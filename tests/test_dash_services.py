@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import importlib
 import json
 import re
@@ -239,8 +240,9 @@ def test_window_figures_resets_statuses_latency_and_events(env):
     dash._svc_record("reranker", _poll(ok=12, buckets=(6, 10, 12, 12), docs=130), NOW - 600)
     dash._svc_record("reranker", _poll(up=False), NOW - 400)
     dash._svc_record("reranker", _poll(ok=1, error=1, buckets=(0, 1, 2, 2), docs=7), NOW - 300)
+    dash._svc_record("reranker", _poll(ok=1, error=1, buckets=(0, 1, 2, 2), docs=7), NOW - 10)
     s = dash.service_stats(900, NOW)[0]
-    assert s["requests"] == {"count": 4, "by_status": {"ok": 3, "error": 1}, "errors": 1}
+    assert s["requests"] == {"count": 4, "by_status": {"ok": 3, "error": 1}, "errors": 1, "not_ok": 1}
     assert s["documents"] == 30 + 7
     assert s["requests_1h"] == 4 and s["requests_24h"] == 4
     assert [e["kind"] for e in s["events"]] == ["down", "up"] and s["downs"] == 1
@@ -266,6 +268,47 @@ def test_health_only_service_is_up_without_metrics(env):
     dash._svc_record("reranker", {"up": True, "model": None, "m": {}}, NOW - 30)
     s = dash.service_stats(900, NOW)[0]
     assert s["up"] is True and s["metrics"] is False and s["requests"]["count"] == 0
+
+
+def test_down_keeps_metrics_layout_and_events(env):
+    """Item: one down poll (or a failed /metrics read) must not turn the card health-only."""
+    dash._svc_record("reranker", _poll(ok=3), NOW - 600)
+    dash._svc_record("reranker", _poll(ok=5), NOW - 300)
+    dash._svc_record("reranker", _poll(up=False), NOW - 10)
+    s = dash.service_stats(900, NOW, series=True)[0]
+    assert s["up"] is False and s["metrics"] is True
+    assert s["requests"]["count"] == 2 and [e["kind"] for e in s["events"]] == ["down"]
+    # up but /metrics failed once: still the metrics card
+    dash._svc_record("reranker", {"up": True, "model": "m", "m": {}}, NOW - 5)
+    assert dash.service_stats(900, NOW)[0]["metrics"] is True
+    # dashboard restart while the service is down: the rows still say it had counters
+    dash._svc_live.clear()
+    dash._svc_track.clear()
+    dash._svc_init("reranker")
+    s = dash.service_stats(900, NOW)[0]
+    assert s["metrics"] is True and s["up"] is None  # not polled yet by this process
+
+
+def test_stale_live_state_is_unknown(env):
+    dash._svc_record("reranker", _poll(ok=3), NOW - 3 * dash.SERVICE_POLL_SEC - 1)
+    lv = dash.service_live(NOW)[0]
+    assert lv["up"] is None and lv["stale"] is True and lv["in_flight"] is None
+    s = dash.service_stats(900, NOW)[0]
+    assert s["up"] is None and s["stale"] is True
+    assert "slotpin_service_up" not in dash.render_metrics()
+    dash._svc_record("reranker", _poll(ok=3), NOW - 1)
+    assert dash.service_live(NOW)[0]["up"] is True and dash.service_live(NOW)[0]["stale"] is False
+
+
+def test_start_time_change_is_a_reset(env):
+    a = _row(0, dict(_m(ok=10, buckets=(10, 10, 10, 10)), start_time=1000.0))
+    b = _row(60, dict(_m(ok=12, buckets=(12, 12, 12, 12)), start_time=2000.0))  # restarted, grew past
+    assert dash._svc_delta(a, b)["req:ok"] == 12
+    c = _row(60, dict(_m(ok=12, buckets=(12, 12, 12, 12)), start_time=1000.0))
+    assert dash._svc_delta(a, c)["req:ok"] == 2
+    m = dash._parse_service_metrics(GUFO_TEXT + "process_start_time_seconds 1.7e9\n")
+    assert m["start_time"] == 1.7e9
+    assert dash._parse_service_metrics("process_start_time_seconds 1.7e9\n") == {}
 
 
 def test_rows_are_pruned_with_retention(env, monkeypatch):
@@ -319,6 +362,84 @@ def test_poll_gufo_like_health_only_and_down():
     assert r == {"up": False, "model": None, "m": {}}
 
 
+class _Routes(BaseHTTPRequestHandler):
+    routes: dict = {}
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        code, body = self.routes.get(self.path, (404, ""))
+        data = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def _serve_codes(routes):
+    H = type("H", (_Routes,), {"routes": routes})
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_health_decides_up_and_models_only_without_health():
+    models = json.dumps({"data": [{"id": "demo-reranker"}]})
+    cases = [
+        ({"/health": (503, "loading"), "/v1/models": (200, models)}, False),
+        ({"/health": (500, "x"), "/v1/models": (200, models)}, False),
+        ({"/v1/models": (200, models)}, True),  # no /health route: /v1/models decides
+        ({"/health": (405, ""), "/v1/models": (200, models)}, True),
+        ({"/health": (404, "")}, False),  # neither route
+    ]
+    for routes, want in cases:
+        srv, url = _serve_codes(routes)
+        try:
+            r = dash._svc_poll(url, timeout=2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert r["up"] is want, routes
+        if want:
+            assert r["model"] == "demo-reranker"
+
+
+def test_oversize_models_and_metrics_are_ignored(monkeypatch):
+    monkeypatch.setattr(dash, "SERVICE_METRICS_MAX", len(GUFO_TEXT) - 1)
+    big = json.dumps({"data": [{"id": "m", "pad": "x" * (dash.SERVICE_MODELS_MAX + 10)}]})
+    srv, url = _serve_codes({"/health": (200, "ok"), "/v1/models": (200, big),
+                             "/metrics": (200, GUFO_TEXT)})
+    try:
+        r = dash._svc_poll(url, timeout=2)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert r == {"up": True, "model": None, "m": {}}  # truncated text is not parsed
+
+
+def test_poll_deadline_skips_remaining_endpoints(monkeypatch):
+    calls = []
+    clock = {"t": 0.0}
+
+    def fake_open(url, timeout=None):
+        calls.append(url)
+        clock["t"] += 10.0  # every request takes "10 s"
+        raise dash.urllib.error.HTTPError(url, 404, "nf", {}, None)
+
+    monkeypatch.setattr(dash.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(dash.time, "monotonic", lambda: clock["t"])
+    r = dash._svc_poll("http://127.0.0.1:9", timeout=3)
+    assert r["up"] is False and calls == ["http://127.0.0.1:9/health"]
+
+
+def test_histograms_with_different_bounds_are_not_merged():
+    other = GUFO_TEXT.replace("gufo_rerank_", "gufo_embed_").replace('le="0.005"', 'le="0.002"')
+    m = dash._parse_service_metrics(GUFO_TEXT + other)
+    assert m["requests"]["ok"] == 6 and m["buckets"] == {}
+    assert dash._svc_figures(collections.Counter({"req:ok": 6}))["p50"] is None
+
+
 # ---------------- empty DASH_SERVICES: nothing changes ----------------
 def test_default_is_empty(monkeypatch):
     monkeypatch.delenv("DASH_SERVICES", raising=False)
@@ -328,6 +449,12 @@ def test_default_is_empty(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(dash)
+
+
+def test_duplicate_service_names_keep_the_first(capsys):
+    pairs = dash._parse_boxes("a=http://127.0.0.1:9000,b=http://127.0.0.1:9001,a=http://127.0.0.1:9002")
+    assert dash._unique_services(pairs) == [("a", "http://127.0.0.1:9000"), ("b", "http://127.0.0.1:9001")]
+    assert "duplicate name 'a' ignored" in capsys.readouterr().out
 
 
 def test_parse_services_like_boxes():
@@ -353,15 +480,16 @@ def test_empty_services_no_polling_no_api_keys(env, monkeypatch):
 
 def test_api_and_metrics_carry_services(env):
     dash._svc_record("reranker", _poll(ok=3), NOW - 600)
-    dash._svc_record("reranker", _poll(ok=5), NOW - 60)
+    dash._svc_record("reranker", _poll(ok=5), NOW - 10)
     st = dash.build_state()
     assert [s["name"] for s in st["services"]] == ["reranker"]
-    assert st["services"][0]["requests"]["count"] == 2
+    assert "requests" not in st["services"][0]  # /api/state: the cheap live view only
+    assert st["services"][0]["up"] is True and st["services"][0]["last_request_ts"] == NOW - 10
     hi = dash.build_history(3600)
-    assert "series" in hi["services"][0]
+    assert hi["services"][0]["requests"]["count"] == 2 and "series" in hi["services"][0]
     txt = dash.render_metrics()
     assert 'slotpin_service_up{service="reranker"} 1' in txt
-    assert 'slotpin_service_last_request_age_seconds{service="reranker"} 60' in txt
+    assert 'slotpin_service_last_request_age_seconds{service="reranker"} 10' in txt
     assert "# TYPE slotpin_service_up gauge" in txt
 
 
@@ -377,6 +505,19 @@ def test_service_collector_survives_a_failing_poll(env, monkeypatch):
     with pytest.raises(Stop):
         dash.service_collector("reranker", "http://127.0.0.1:9")
     assert dash._svc_live["reranker"]["up"] is False
+    # an error anywhere else in the loop is logged and the loop goes on
+    n = {"sleeps": 0}
+
+    def sleep(*_):
+        n["sleeps"] += 1
+        if n["sleeps"] >= 2:
+            raise Stop()
+
+    monkeypatch.setattr(dash, "_svc_record", lambda *a: (_ for _ in ()).throw(RuntimeError("db")))
+    monkeypatch.setattr(dash.time, "sleep", sleep)
+    with pytest.raises(Stop):
+        dash.service_collector("reranker", "http://127.0.0.1:9")
+    assert n["sleeps"] == 2
 
 
 # ---------------- page ----------------
@@ -388,7 +529,7 @@ def _svc(**over):
         "kind": "rerank",
         "metrics": True,
         "in_flight": 0,
-        "requests": {"count": 3, "by_status": {"ok": 3}, "errors": 0},
+        "requests": {"count": 3, "by_status": {"ok": 3}, "errors": 0, "not_ok": 0},
         "requests_1h": 1,
         "requests_24h": 3,
         "documents": 44,
@@ -427,7 +568,8 @@ def test_page_services_group_card_and_summary(tmp_path):
     c = _card(html, "reranker")
     assert c["cls"] == "" and c["big"].startswith("0.38")
     assert "up · demo-reranker" in c["sub"] and "p95 0.93 s" in c["sub"]
-    assert "req 1h 1 · 24h 3" in c["sub"] and "44 docs" in c["sub"] and "38,778 tok" in c["sub"]
+    assert "req 1h 1 · 24h 3" in c["sub"] and "<br>44 docs · 38,778 tok<br>" in c["sub"]
+    assert "3 req" not in c["sub"]  # the window count is not repeated
     assert "last request 18h 0m ago" in c["sub"] and "⚠" not in c["sub"]  # idle is not a warning
     assert "reranker · 3/24h · 0.4s · 18h ago" in html
 
@@ -441,14 +583,27 @@ def test_page_services_amber_and_red(tmp_path):
         res = _run(tmp_path, 3600, state=_state(services=[s]), history=hi, wins=(3600,))
         return res["w3600"]
 
-    html = run(requests={"count": 4, "by_status": {"ok": 3, "cancelled": 1}, "errors": 1})
+    html = run(requests={"count": 5, "by_status": {"ok": 2, "cancelled": 1, "invalid": 1, "error": 1},
+                         "errors": 1, "not_ok": 3})
     c = _card(html, "reranker")
-    assert c["cls"] == "warn" and '<span class="sum-warn">⚠ 1 not ok (cancelled 1)</span>' in c["sub"]
-    assert '<span class="sum-warn">⚠ reranker 1 not ok</span>' in html
+    assert c["cls"] == "warn"
+    assert ('44 docs · 38,778 tok · cancelled 1 · <span class="sum-warn">⚠ error 1</span> · invalid 1'
+            in c["sub"])
+    assert '<span class="sum-warn">⚠ reranker 1 errors</span>' in html
+    # cancelled / invalid alone are neutral
+    html = run(requests={"count": 4, "by_status": {"ok": 2, "cancelled": 1, "invalid": 1},
+                         "errors": 0, "not_ok": 2})
+    c = _card(html, "reranker")
+    assert c["cls"] == "" and "cancelled 1 · invalid 1" in c["sub"] and "⚠" not in html
     html = run(up=False)
     c = _card(html, "reranker")
     assert c["cls"] == "crit" and '<span class="sum-crit">⚠ down</span>' in c["sub"]
+    assert "p95 0.93 s" in c["sub"] and "44 docs" in c["sub"]  # window figures stay while down
     assert "⚠ reranker down" in html
+    html = run(up=None, stale=True)
+    c = _card(html, "reranker")
+    assert c["cls"] == "warn" and '<span class="sum-warn">⚠ stale</span>' in c["sub"]
+    assert "⚠ reranker stale" in html
     html = run(device_lost=1)
     assert _card(html, "reranker")["cls"] == "crit" and "device lost" in html
     # health-only service: state headline, no latency
@@ -470,3 +625,25 @@ def test_page_escapes_service_strings(tmp_path):
 def test_page_script_has_service_charts_and_no_network():
     html = dash.render_page()
     assert "function svcCharts(" in html and "requests per bucket" in html
+    assert "hit(vx){if(o.nohit)return null;" in html  # service markers never filter the turn list
+    assert html.count("nohit:true") == 2
+
+
+@needs_node
+def test_phone_summary_without_latency_has_no_unit(tmp_path):
+    s = _svc(latency={"p50": None, "p95": None})
+    hi = _hist()
+    hi["services"] = [s]
+    res = _run(tmp_path, 900, state=_state(services=[s]), history=hi, wins=(900,))
+    assert "reranker · 3/24h · — · 18h ago" in res["w900"]
+
+
+@needs_node
+def test_service_charts_render_while_down(tmp_path):
+    s = _svc(up=False, series=[], events=[{"t": NOW - 60, "kind": "down"}])
+    hi = _hist()
+    hi["services"] = [s]
+    res = _run(tmp_path, 900, state=_state(services=[s]), history=hi, wins=(900,))
+    html = res["w900"]  # chart markup is in the group even while collapsed
+    assert 'data-id="svc0_lat"' in html and 'data-id="svc0_req"' in html
+    assert "mk-down" in html and "service down" in html

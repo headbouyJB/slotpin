@@ -735,7 +735,7 @@ def seed_service(dash, svc: FakeReranker, t0: float, now: float) -> None:
         t = m * 60.0 + 30.0
         if not svc.up(t):
             rows.append((SERVICE, m * 60, t, 0, None, None, None, None, None, None, None, None,
-                         None, None, last_req))
+                         None, None, last_req, None))
         else:
             c = svc.counters(t)
             total = sum(c["requests"].values())
@@ -747,7 +747,7 @@ def seed_service(dash, svc: FakeReranker, t0: float, now: float) -> None:
             rows.append((SERVICE, m * 60, t, 1, SERVICE_MODEL, "rerank",
                          json.dumps({k: float(v) for k, v in c["requests"].items()}),
                          float(c["documents"]), float(c["tokens"]), round(c["seconds_sum"], 3),
-                         float(c["count"]), json.dumps(bk), 0.0, 0.0, last_req))
+                         float(c["count"]), json.dumps(bk), 0.0, 0.0, last_req, None))
         m += 1
     con = dash._db()
     with con:
