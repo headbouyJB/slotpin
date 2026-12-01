@@ -647,7 +647,7 @@ or build string, and never prompt text. Label values are escaped per the format.
 | `slotpin_power_watts` | gauge | — | `energy.power_w`; omitted while the feed is stale |
 | `slotpin_energy_kwh_total` | counter | — | `energy.total_kwh`, the plug's own cumulative counter |
 | `slotpin_temperature_celsius` | gauge | `sensor` | `temps.cpu_c` / `gpu_c` / `nvme_c` |
-| `slotpin_service_up`, `slotpin_service_requests_in_flight`, `slotpin_service_last_request_age_seconds` | gauge | `service` | `/api/state` `services[]` (`up`, `in_flight`, `last_request_age_s`); only with `DASH_SERVICES`, omitted while stale |
+| `slotpin_service_up`, `slotpin_service_requests_in_flight`, `slotpin_service_last_request_age_seconds` | gauge | `service` | `/api/state` `services[]` (`up`, `in_flight`, `last_request_age_s`); only with `DASH_SERVICES`, `up` and `in_flight` omitted while stale |
 
 A gauge whose value is unknown (no energy feed, no NVMe sensor) is omitted rather
 than reported as 0. The exposition is one `build_state()` (the `/api/state` body,
