@@ -60,6 +60,7 @@ The environment variables, read once at start-up:
 | `DASH_TEMP_WARN_C` / `DASH_TEMP_CRIT_C` | `85` / `95` | Temperature card amber / red thresholds. |
 | `DASH_LABEL` | the hostname | This box's name, shown in the header and matched against `DASH_BOXES` to highlight the active tab. |
 | `DASH_BOXES` | empty | `name=url,name=url,...` for the header's box switcher; empty = no switcher. |
+| `DASH_SERVICES` | empty | `name=url,name=url,...` side services to watch read-only (same format as `DASH_BOXES`, e.g. `reranker=http://127.0.0.1:9000`); empty = no Services group and no polling. See "Services" below. |
 
 The data-source variables (`DASH_METRICS`, `DASH_UPSTREAM`, `DASH_PROXY`,
 `DASH_SLOTPIN_CFG`) must point at the same deployment the proxy uses.
@@ -192,7 +193,7 @@ null when idle).
 
 ## What it shows
 
-**Cards** (four labelled groups, the same in every window: `Live 15m`, `1h`,
+**Cards** (four labelled groups, plus Services when `DASH_SERVICES` is set; the same in every window: `Live 15m`, `1h`,
 `24h`, `72h`, `7d`). A card has one label, unit and headline measure
 whatever the window; the headline is the window median and the sub-line adds
 the p95 and/or the "now" value. A card never appears or disappears with
@@ -224,12 +225,12 @@ memory, Power and the temperatures, which come from the `/api/history` summary
 and `/api/state` (`system`, `energy`, `temps`). Charts sit under each
 group (see Charts below).
 
-The page order is: live slots, Performance, Cache, Health, System, recent
-requests.
+The page order is: live slots, Performance, Cache, Health, Services (only
+with `DASH_SERVICES`), System, recent requests.
 
 Each group's header toggles it. At desktop widths a collapsed group shows its
 cards only and an open one adds its charts; groups start collapsed, so the
-default view is the cards. Below 640 px all four groups collapse to a one-line header (group name plus
+default view is the cards. Below 640 px all groups collapse to a one-line header (group name plus
 two or three headline numbers) that expands on tap. In the Health
 summary the warning sign sits on the item that is amber or red (`up · ⚠ 4 failed ·
 26.5 GB free`, `⚠ stalled · …`, `… · ⚠ 1.2 GB free`), coloured like its card. The
@@ -387,6 +388,78 @@ event markers. "no data" when the window has no qualifying turns (or the
 server predates the field). The two charts follow the window selector and
 refresh with `/api/history`.
 
+## Services (side model servers)
+
+A box can run other model servers that clients call directly rather than
+through the proxy, for example a Gufo reranker (`gufo serve rerank`). List them
+in `DASH_SERVICES` (`name=url,...`) and the page gets a **Services** group
+between Health and System, one card per service. With `DASH_SERVICES` empty
+(the default) there is no group, no polling and no `services` key in the API.
+The dashboard only reads from a service; nothing in the proxy or its request
+path changes.
+
+**Polling.** Each service has its own collector thread, so a slow or dead one
+never holds up the main collector or the other services. About every 15 s it
+reads, with 3 s timeouts:
+
+- `GET /health` (2xx = up; a service that only answers `GET /v1/models` also counts as up);
+- `GET /v1/models` for the model id (the first entry of `data`);
+- `GET /metrics` (Prometheus text). Recognised families, for any task name
+  `<kind>`: `gufo_<kind>_requests_total{status}`,
+  `gufo_<kind>_request_seconds_bucket{le}` / `_sum` / `_count`,
+  `gufo_<kind>_documents_total`, `gufo_<kind>_input_tokens_total`,
+  `gufo_<kind>_requests_in_flight` and `gufo_device_lost_total`. Several kinds on
+  one server are summed; a `requests_total` without a `status` label counts as
+  `ok`. A service with no `/metrics`, or none of these families, still gets an
+  up / down card ("no request metrics").
+
+**Storage.** Table `service_samples`, one row per service per minute (the
+newest poll of that minute): `ts`, `name`, `up`, `model`, `kind`, the cumulative
+counters (`requests` per status and `buckets` per `le` as JSON, `documents`,
+`tokens`, `seconds_sum`, `seconds_count`, `device_lost`), `in_flight` and
+`last_request_ts`. Up / down transitions go to `service_events` (`ts`, `name`,
+`kind`) when they happen, compared with the newest stored row after a dashboard
+restart. Both are pruned after `RETENTION_DAYS` like the other tables.
+
+**Window figures** are deltas between consecutive rows, each counted at the
+time of the newer row, with the last row before the window as the baseline. When
+any count goes backwards the service restarted: that step counts every new
+counter value from zero, and no delta is ever negative (a restart after which
+the counters have already grown past their old values is not detectable).
+Latency p50 / p95 come from the summed bucket deltas by linear interpolation
+inside the bucket, as Prometheus `histogram_quantile` does (from 0 in the first
+bucket; a quantile in the `+Inf` bucket gives the highest finite bound; `null`
+with no requests). "Last request" is the time of the newest poll at which the
+total request count had increased (after a restart: any requests at all); it is
+kept in the rows, so it survives a dashboard restart.
+
+**API.** `/api/state` (live window) and `/api/history` (selected window) carry
+`services`, a list with per service: `name`, `up` (`null` until the first
+poll), `model`, `kind`, `metrics` (request counters seen), `in_flight`,
+`poll_age_s`, `requests` (`count`, `by_status`, `errors` = all non-`ok`
+statuses) in the window, `requests_1h`, `requests_24h`, `documents`, `tokens`,
+`latency` (`p50`, `p95`, seconds), `device_lost` (increase in the window),
+`last_request_ts`, `last_request_age_s`, `events` (`t`, `kind` `down`/`up`) and
+`downs`. `/api/history` adds `series` per request bucket (`t`, `n`, `errors`,
+`p50`, `p95`, `documents`; buckets without requests omitted).
+
+**Card.** Label = the service name; headline = median latency in the window
+(seconds), or `up` / `down` for a service without request metrics. Sub-lines:
+state · model (· in flight); `p95 · req 1h N · 24h N`; requests · documents ·
+tokens in the window; `last request 18h 3m ago`. Red when down or
+`gufo_device_lost_total` grew in the window, amber when any request in the window
+ended with a status other than `ok`; the ⚠ sits on that item. An idle service
+is not a warning: the last-request age is shown neutrally. On a phone the group
+collapses to `reranker · 36/24h · 0.2s · 1h ago` (`⚠ reranker down` when red).
+Charts (behind "show charts"): latency per bucket (p50 line, p50-p95 band) and
+requests per bucket (bars, errors in the readout) for each service with
+metrics, with that service's own down / up events as markers.
+
+**Prometheus.** `/metrics` adds gauges `slotpin_service_up`,
+`slotpin_service_requests_in_flight` and
+`slotpin_service_last_request_age_seconds`, labelled `service` (the configured
+names). Omitted when unknown; nothing when `DASH_SERVICES` is empty.
+
 ## How the historical view works
 
 A background collector folds every completed request (from `metrics.jsonl`,
@@ -526,7 +599,7 @@ names from the operator's config, `unknown` when a row has none), `status`
 seven `DEPTH_LABELS` bins of `prompt_n`), `concurrency` (`1`, `2`, `3`, `4+`,
 `?`: the turn's mean concurrency rounded to the nearest whole slot, `?` when the
 row has none; always present on the decode histogram, whatever the slot count),
-`sensor` (`cpu`, `gpu`, `nvme`) and `le`. No prefix, slot, request id, config id
+`sensor` (`cpu`, `gpu`, `nvme`), `service` (the names in `DASH_SERVICES`) and `le`. No prefix, slot, request id, config id
 or build string, and never prompt text. Label values are escaped per the format.
 
 | Family | Type | Labels | Source |
@@ -548,6 +621,7 @@ or build string, and never prompt text. Label values are escaped per the format.
 | `slotpin_power_watts` | gauge | — | `energy.power_w`; omitted while the feed is stale |
 | `slotpin_energy_kwh_total` | counter | — | `energy.total_kwh`, the plug's own cumulative counter |
 | `slotpin_temperature_celsius` | gauge | `sensor` | `temps.cpu_c` / `gpu_c` / `nvme_c` |
+| `slotpin_service_up`, `slotpin_service_requests_in_flight`, `slotpin_service_last_request_age_seconds` | gauge | `service` | `/api/state` `services[]` (`up`, `in_flight`, `last_request_age_s`); only with `DASH_SERVICES` |
 
 A gauge whose value is unknown (no energy feed, no NVMe sensor) is omitted rather
 than reported as 0. The exposition is one `build_state()` (the `/api/state` body,
