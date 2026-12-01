@@ -14,10 +14,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import socket
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -59,6 +61,12 @@ TEMP_CRIT_C = float(os.environ.get("DASH_TEMP_CRIT_C", "95"))
 # must match DASH_LABEL for the header to mark it as the active tab.
 DASH_LABEL = os.environ.get("DASH_LABEL", socket.gethostname())
 DASH_BOXES = os.environ.get("DASH_BOXES", "")
+# Side services: other model servers on the box that clients call directly, not
+# through the proxy (e.g. a Gufo reranker), as "name=url,name=url,...". Each is
+# polled read-only (/health, /v1/models, /metrics); empty = no Services group.
+DASH_SERVICES = os.environ.get("DASH_SERVICES", "")
+SERVICE_POLL_SEC = 15
+SERVICE_TIMEOUT_S = 3
 
 _lock = threading.Lock()
 _live = {
@@ -758,6 +766,11 @@ def _db():
         con.execute("ALTER TABLE kv_events ADD COLUMN bytes INTEGER")
     con.execute("CREATE INDEX IF NOT EXISTS kv_events_ts ON kv_events(ts)")
     con.execute("CREATE TABLE IF NOT EXISTS prom_base(key TEXT PRIMARY KEY, v REAL)")
+    con.execute(SERVICE_SAMPLES_DDL)
+    if "start_time" not in {r[1] for r in con.execute("PRAGMA table_info(service_samples)")}:
+        con.execute("ALTER TABLE service_samples ADD COLUMN start_time REAL")
+    con.execute("CREATE INDEX IF NOT EXISTS service_samples_ts ON service_samples(name, ts)")
+    con.execute("CREATE TABLE IF NOT EXISTS service_events(ts REAL, name TEXT, kind TEXT)")
     return con
 
 
@@ -830,6 +843,8 @@ def _flush_db():
         _prom_fold_safe(con, cutoff)
         con.execute("DELETE FROM requests WHERE ts < ?", (cutoff,))
         con.execute("DELETE FROM kv_events WHERE ts < ?", (cutoff,))
+        con.execute("DELETE FROM service_samples WHERE ts < ?", (cutoff,))
+        con.execute("DELETE FROM service_events WHERE ts < ?", (cutoff,))
         con.commit()
         con.close()
     except Exception as e:
@@ -1844,6 +1859,559 @@ def collector():
         time.sleep(POLL_SEC)
 
 
+# ---------------- side services (DASH_SERVICES) ----------------
+# Other model servers on the box that clients call directly, not through the
+# proxy. Each configured service gets its own poller thread (so a slow or dead
+# one never holds up the main collector or the others) that reads /health,
+# /v1/models and /metrics with short timeouts and keeps one sample row per
+# service per minute (the newest poll of that minute) with the cumulative
+# counters. Window figures are deltas between those rows.
+SERVICE_SAMPLES_DDL = """CREATE TABLE IF NOT EXISTS service_samples(
+    name TEXT, minute INTEGER, ts REAL, up INTEGER, model TEXT, kind TEXT,
+    requests TEXT, documents REAL, tokens REAL, seconds_sum REAL, seconds_count REAL,
+    buckets TEXT, in_flight REAL, device_lost REAL, last_request_ts REAL, start_time REAL,
+    PRIMARY KEY(name, minute))"""
+_SVC_COLS = (
+    "ts",
+    "up",
+    "model",
+    "kind",
+    "requests",
+    "documents",
+    "tokens",
+    "seconds_sum",
+    "seconds_count",
+    "buckets",
+    "in_flight",
+    "device_lost",
+    "last_request_ts",
+    "start_time",
+)
+# gufo_<kind>_<family>{labels} value; <kind> is whatever the server calls its task
+_SVC_LINE = re.compile(
+    r"^gufo_([a-z0-9_]+?)_(requests_total|request_seconds_bucket|request_seconds_sum"
+    r"|request_seconds_count|documents_total|input_tokens_total|requests_in_flight)"
+    r"(?:\{([^}]*)\})?\s+(\S+)"
+)
+_SVC_LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
+_SVC_DEVICE_LOST = re.compile(r"^gufo_device_lost_total(?:\{[^}]*\})?\s+(\S+)")
+_SVC_START = re.compile(r"^process_start_time_seconds(?:\{[^}]*\})?\s+(\S+)")
+SERVICE_MODELS_MAX = 64 << 10  # bytes read from /v1/models
+SERVICE_METRICS_MAX = 1 << 20  # bytes read from /metrics; a longer page is ignored, not truncated
+_svc_live = {}  # name -> {"up", "model", "kind", "in_flight", "has_metrics", "poll_ts"}
+_svc_track = {}  # name -> {"prev": last metrics seen, "up": last state, "last_req": epoch}
+
+
+def _le_key(le):
+    """Canonical text for a histogram bound ('+Inf', or the float's repr)."""
+    try:
+        v = float(le)
+    except ValueError:
+        return None
+    return "+Inf" if v == math.inf else repr(v)
+
+
+def _parse_service_metrics(txt):
+    """A side service's Prometheus text -> its request counters, or {} if none.
+
+    Reads the families `gufo_<kind>_requests_total{status}`,
+    `gufo_<kind>_request_seconds_{bucket,sum,count}`, `gufo_<kind>_documents_total`,
+    `gufo_<kind>_input_tokens_total`, `gufo_<kind>_requests_in_flight` and
+    `gufo_device_lost_total`, for any <kind>; several kinds on one server are
+    summed; their latency histograms only when every kind has the same bucket
+    bounds (otherwise `buckets` is empty and the quantiles are unknown). A
+    requests_total without a status label counts as `ok`. A generic
+    `process_start_time_seconds`, when present, is kept as `start_time` (a change
+    in it marks a restart).
+    """
+    out = {"requests": {}, "buckets": {}, "documents": None, "tokens": None, "seconds_sum": None,
+           "seconds_count": None, "in_flight": None, "device_lost": None, "start_time": None}
+    kinds = []
+    kb = {}  # kind -> {le: count}
+    found = False
+
+    def add(key, v):
+        out[key] = v if out[key] is None else out[key] + v
+
+    for line in (txt or "").splitlines():
+        line = line.strip()
+        m = _SVC_START.match(line)
+        if m:
+            try:
+                v = float(m.group(1))
+            except ValueError:
+                continue
+            if math.isfinite(v):
+                out["start_time"] = v
+            continue
+        m = _SVC_DEVICE_LOST.match(line)
+        if m:
+            try:
+                v = float(m.group(1))
+            except ValueError:
+                continue
+            if math.isfinite(v):
+                add("device_lost", v)
+            continue
+        m = _SVC_LINE.match(line)
+        if not m:
+            continue
+        kind, fam, labels, val = m.groups()
+        try:
+            v = float(val)
+        except ValueError:
+            continue
+        if not math.isfinite(v):
+            continue
+        lab = dict(_SVC_LABEL.findall(labels or ""))
+        found = True
+        if kind not in kinds:
+            kinds.append(kind)
+        if fam == "requests_total":
+            st = lab.get("status") or "ok"
+            out["requests"][st] = out["requests"].get(st, 0.0) + v
+        elif fam == "request_seconds_bucket":
+            le = _le_key(lab.get("le", ""))
+            if le is not None:
+                d = kb.setdefault(kind, {})
+                d[le] = d.get(le, 0.0) + v
+        elif fam == "request_seconds_sum":
+            add("seconds_sum", v)
+        elif fam == "request_seconds_count":
+            add("seconds_count", v)
+        elif fam == "documents_total":
+            add("documents", v)
+        elif fam == "input_tokens_total":
+            add("tokens", v)
+        else:
+            add("in_flight", v)
+    if not found:
+        return {}
+    if len({frozenset(d) for d in kb.values()}) == 1:  # identical bounds (or a single kind)
+        for d in kb.values():
+            for le, v in d.items():
+                out["buckets"][le] = out["buckets"].get(le, 0.0) + v
+    out["kind"] = "+".join(kinds)
+    return out
+
+
+def _svc_get(url, limit, timeout):
+    """GET -> body bytes, None when longer than `limit`. Raises on HTTP errors."""
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        body = r.read(limit + 1)
+    return None if len(body) > limit else body
+
+
+def _svc_poll(url, timeout=SERVICE_TIMEOUT_S):
+    """One read-only poll of a side service -> {"up", "model", "m"}.
+
+    up: /health decides (2xx = up, any other answer or no answer = down); only
+    when the service has no /health route (404, 405, 501) does an answer from
+    /v1/models count as up. m: parsed /metrics ({} when the service has none, it
+    is not recognised or it is longer than SERVICE_METRICS_MAX). The whole poll
+    stops trying further endpoints after 2 x timeout."""
+    base = url.rstrip("/")
+    deadline = time.monotonic() + 2 * timeout
+
+    def left():
+        return min(timeout, deadline - time.monotonic())
+
+    up = False
+    no_health = False
+    try:
+        with urllib.request.urlopen(base + "/health", timeout=timeout) as r:
+            up = 200 <= r.status < 300
+    except urllib.error.HTTPError as e:
+        no_health = e.code in (404, 405, 501)
+    except Exception:
+        pass
+    model = None
+    if (up or no_health) and left() > 0:
+        try:
+            body = _svc_get(base + "/v1/models", SERVICE_MODELS_MAX, left())
+            j = json.loads(body) if body is not None else None
+            data = j.get("data") if isinstance(j, dict) else None
+            if isinstance(data, list) and data and isinstance(data[0], dict):
+                mid = data[0].get("id")
+                model = str(mid)[:200] if mid is not None else None
+            if no_health:
+                up = True
+        except Exception:
+            pass
+    m = {}
+    if up and left() > 0:
+        try:
+            body = _svc_get(base + "/metrics", SERVICE_METRICS_MAX, left())
+            if body is not None:
+                m = _parse_service_metrics(body.decode("utf-8", "replace"))
+        except Exception:
+            m = {}
+    return {"up": up, "model": model, "m": m}
+
+
+def _svc_total(m):
+    return sum(m["requests"].values()) if m and m.get("requests") else None
+
+
+def _svc_init(name):
+    """Restore a service's tracking (last counters, state, last request) from its newest row."""
+    tr = {"prev": None, "up": None, "last_req": None}
+    try:
+        con = _db()
+        try:
+            r = con.execute(
+                f"SELECT {', '.join(_SVC_COLS)} FROM service_samples WHERE name=? "
+                "ORDER BY ts DESC LIMIT 1",
+                (name,),
+            ).fetchone()
+            if r is not None:
+                row = _svc_row(r)
+                tr["up"] = bool(row["up"])
+                tr["last_req"] = row["last_request_ts"]
+                prev = con.execute(
+                    f"SELECT {', '.join(_SVC_COLS)} FROM service_samples WHERE name=? "
+                    "AND requests IS NOT NULL ORDER BY ts DESC LIMIT 1",
+                    (name,),
+                ).fetchone()
+                if prev is not None:
+                    p = _svc_row(prev)
+                    tr["prev"] = {k: p[k] for k in _SVC_FLAT_SRC}
+        finally:
+            con.close()
+    except Exception as e:
+        print("service init skipped:", e)
+    with _lock:
+        _svc_track[name] = tr
+    return tr
+
+
+_SVC_FLAT_SRC = ("requests", "buckets", "documents", "tokens", "seconds_sum", "seconds_count",
+                 "device_lost", "start_time")
+
+
+def _svc_record(name, res, now):
+    """Fold one poll: live state, last-request tracking, up/down events, the minute row."""
+    with _lock:
+        tr = _svc_track.setdefault(name, {"prev": None, "up": None, "last_req": None})
+        up = bool(res.get("up"))
+        m = res.get("m") or {}
+        event = None
+        if tr["up"] is not None and tr["up"] != up:
+            event = "up" if up else "down"
+        tr["up"] = up
+        if m:
+            cur, prev = _svc_total(m), _svc_total(tr["prev"])
+            restarted = cur is not None and prev is not None and cur < prev
+            st0, st1 = (tr["prev"] or {}).get("start_time"), m.get("start_time")
+            if st0 is not None and st1 is not None and st0 != st1:
+                restarted = True
+            if cur is not None and prev is not None and (
+                (cur > prev and not restarted) or (restarted and cur > 0)
+            ):
+                tr["last_req"] = now
+            tr["prev"] = {k: m.get(k) for k in _SVC_FLAT_SRC}
+        _svc_live[name] = {
+            "up": up,
+            "model": res.get("model"),
+            "kind": m.get("kind"),
+            "in_flight": m.get("in_flight"),
+            "has_metrics": bool(m),
+            "poll_ts": now,
+        }
+        row = (
+            name,
+            int(now // SAMPLE_SEC) * SAMPLE_SEC,
+            now,
+            1 if up else 0,
+            res.get("model"),
+            m.get("kind"),
+            json.dumps(m["requests"]) if m else None,
+            m.get("documents"),
+            m.get("tokens"),
+            m.get("seconds_sum"),
+            m.get("seconds_count"),
+            json.dumps(m["buckets"]) if m else None,
+            m.get("in_flight"),
+            m.get("device_lost"),
+            tr["last_req"],
+            m.get("start_time"),
+        )
+    try:
+        con = _db()
+        with con:
+            con.execute(
+                "INSERT OR REPLACE INTO service_samples(name, minute, "
+                + ", ".join(_SVC_COLS)
+                + ") VALUES(" + ", ".join("?" * (len(_SVC_COLS) + 2)) + ")",
+                row,
+            )
+            if event:
+                con.execute(
+                    "INSERT INTO service_events(ts, name, kind) VALUES(?, ?, ?)", (now, name, event)
+                )
+        con.close()
+    except Exception as e:
+        print("service sample error:", e)
+
+
+def service_collector(name, url):
+    """Poller thread for one side service (started only when DASH_SERVICES is set)."""
+    _svc_init(name)
+    while True:
+        try:
+            now = time.time()
+            try:
+                res = _svc_poll(url)
+            except Exception:
+                res = {"up": False, "model": None, "m": {}}
+            _svc_record(name, res, now)
+        except Exception as e:  # never let one bad poll end the thread
+            print(f"service {name} poll error:", e)
+        time.sleep(SERVICE_POLL_SEC)
+
+
+def start_service_collectors():
+    """One daemon thread per configured service; none (and no polling) when unset."""
+    for name, url in SERVICES:
+        threading.Thread(target=service_collector, args=(name, url), daemon=True).start()
+
+
+def _svc_row(r):
+    d = dict(zip(_SVC_COLS, r, strict=True))
+    for k in ("requests", "buckets"):
+        try:
+            v = json.loads(d[k]) if d[k] else None
+        except Exception:
+            v = None
+        d[k] = v if isinstance(v, dict) else None
+    return d
+
+
+def _svc_flat(row):
+    """A sample row's counters as one flat {key: value} dict (missing ones skipped)."""
+    out = {}
+    for st, v in (row.get("requests") or {}).items():
+        out["req:" + st] = v
+    for le, v in (row.get("buckets") or {}).items():
+        out["le:" + le] = v
+    for k in ("documents", "tokens", "seconds_sum", "seconds_count", "device_lost"):
+        if row.get(k) is not None:
+            out[k] = row[k]
+    return out  # start_time is not a counter: _svc_delta compares it separately
+
+
+def _svc_delta(prev, cur):
+    """Counter increase from one sample to the next, never negative.
+
+    When any count went backwards the service restarted: every counter of the
+    new sample is then the increase since the restart (counted from zero). The
+    float seconds_sum is not used to detect that (formatting can wobble it). A
+    changed process_start_time_seconds (start_time) is a restart as well."""
+    a, b = _svc_flat(prev), _svc_flat(cur)
+    reset = any(k in a and v < a[k] for k, v in b.items() if k != "seconds_sum")
+    s0, s1 = prev.get("start_time"), cur.get("start_time")
+    if s0 is not None and s1 is not None and s0 != s1:
+        reset = True
+    return {k: (v if reset else max(0.0, v - a.get(k, 0.0))) for k, v in b.items()}
+
+
+def _svc_steps(rows):
+    """[(ts, delta)] between consecutive rows that carry counters (chronological rows)."""
+    out = []
+    prev = None
+    for r in rows:
+        if r.get("requests") is None:
+            continue
+        if prev is not None:
+            out.append((r["ts"], _svc_delta(prev, r)))
+        prev = r
+    return out
+
+
+def _svc_sum(steps):
+    tot = collections.Counter()
+    for _ts, d in steps:
+        tot.update(d)
+    return tot
+
+
+def _hist_quantile(q, buckets):
+    """Quantile from cumulative histogram bucket counts {le text: count}, like
+    Prometheus histogram_quantile: linear interpolation inside the bucket (from 0
+    for the first one); a rank in the +Inf bucket returns the highest finite
+    bound. None when there are no observations or no +Inf bucket."""
+    items = []
+    for le, c in (buckets or {}).items():
+        try:
+            items.append((float(le), float(c)))
+        except (TypeError, ValueError):
+            continue
+    items.sort()
+    if not items or items[-1][0] != math.inf:
+        return None
+    total = items[-1][1]
+    if not total > 0:
+        return None
+    rank = q * total
+    prev_le, prev_c = 0.0, 0.0
+    run = 0.0
+    for i, (le, c) in enumerate(items):
+        run = max(run, c)  # keep cumulative counts monotonic
+        if run >= rank:
+            if le == math.inf:
+                return items[i - 1][0] if i else None
+            if (i == 0 and le <= 0) or run == prev_c:
+                return le
+            return prev_le + (le - prev_le) * (rank - prev_c) / (run - prev_c)
+        prev_le, prev_c = le, run
+    return None
+
+
+def _svc_figures(tot):
+    """Summed deltas -> the card figures for one window."""
+    by = {k[4:]: int(round(v)) for k, v in tot.items() if k.startswith("req:")}
+    bk = {k[3:]: v for k, v in tot.items() if k.startswith("le:")}
+    count = sum(by.values())
+    return {
+        "count": count,
+        "by_status": by,
+        "errors": by.get("error", 0),
+        "not_ok": sum(v for k, v in by.items() if k != "ok"),
+        "p50": _r(_hist_quantile(0.5, bk), 3) if count else None,
+        "p95": _r(_hist_quantile(0.95, bk), 3) if count else None,
+        "documents": int(round(tot.get("documents", 0))),
+        "tokens": int(round(tot.get("tokens", 0))),
+        "device_lost": int(round(tot.get("device_lost", 0))),
+    }
+
+
+def _svc_live_view(name, now):
+    """A service's live state from memory only (no database): the /api/state view."""
+    with _lock:
+        live = dict(_svc_live.get(name) or {})
+        last_req = (_svc_track.get(name) or {}).get("last_req")
+    age = round(now - live["poll_ts"], 1) if live.get("poll_ts") else None
+    stale = age is not None and age > 3 * SERVICE_POLL_SEC
+    return {
+        "name": name,
+        "up": None if stale else live.get("up"),
+        "stale": stale,
+        "model": live.get("model"),
+        "kind": live.get("kind"),
+        "in_flight": None if stale else live.get("in_flight"),
+        "poll_age_s": age,
+        "last_request_ts": last_req,
+        "last_request_age_s": round(now - last_req, 1) if last_req is not None else None,
+    }
+
+
+def service_live(now=None):
+    """Cheap per-service live view for /api/state and /metrics; [] when none configured."""
+    now = time.time() if now is None else now
+    return [_svc_live_view(name, now) for name, _url in SERVICES]
+
+
+def service_stats(window_sec, now=None, series=False):
+    """Per configured service: live state plus window figures (and chart series).
+
+    [] when DASH_SERVICES is empty. Window figures come from deltas between the
+    service_samples rows (counter resets handled by _svc_delta), counting each
+    step at the time of its newer row; the row just before the window is the
+    baseline."""
+    if not SERVICES:
+        return []
+    now = time.time() if now is None else now
+    cutoff = now - window_sec
+    since = min(cutoff, now - 86400)
+    width = bucket_width(window_sec)
+    cols = ", ".join(_SVC_COLS)
+    out = []
+    try:
+        con = _db()
+    except Exception as e:
+        print("service stats error:", e)
+        con = None
+    for name, _url in SERVICES:
+        rows, evs = [], []
+        if con is not None:
+            try:
+                base = con.execute(
+                    f"SELECT {cols} FROM service_samples WHERE name=? AND ts < ? "
+                    "AND requests IS NOT NULL ORDER BY ts DESC LIMIT 1",
+                    (name, since),
+                ).fetchall()
+                cur = con.execute(
+                    f"SELECT {cols} FROM service_samples WHERE name=? AND ts >= ? AND ts <= ? "
+                    "ORDER BY ts",
+                    (name, since, now),
+                ).fetchall()
+                rows = [_svc_row(r) for r in base + cur]
+                evs = con.execute(
+                    "SELECT ts, kind FROM service_events WHERE name=? AND ts >= ? AND ts <= ? "
+                    "ORDER BY ts",
+                    (name, cutoff, now),
+                ).fetchall()
+            except Exception as e:
+                print("service stats error:", e)
+        steps = _svc_steps(rows)
+        win = _svc_figures(_svc_sum(s for s in steps if s[0] >= cutoff))
+        lv = _svc_live_view(name, now)
+        with _lock:
+            has_live = bool((_svc_live.get(name) or {}).get("has_metrics"))
+        last_req = lv["last_request_ts"]
+        newest = rows[-1] if rows else None
+        if last_req is None and newest is not None:
+            last_req = newest.get("last_request_ts")
+        # request counters seen in any row of the span (or the baseline before it): a
+        # down poll or one failed /metrics read must not turn the card health-only
+        has_m = has_live or any(r.get("requests") is not None for r in rows)
+        known = next((r for r in reversed(rows) if r.get("model") or r.get("kind")), {})
+        s = {
+            "name": name,
+            "up": lv["up"],
+            "stale": lv["stale"],
+            "model": lv["model"] or known.get("model"),
+            "kind": lv["kind"] or known.get("kind"),
+            "metrics": has_m,
+            "in_flight": lv["in_flight"],
+            "poll_age_s": lv["poll_age_s"],
+            "requests": {k: win[k] for k in ("count", "by_status", "errors", "not_ok")},
+            "requests_1h": sum(
+                int(round(v)) for k, v in _svc_sum(x for x in steps if x[0] >= now - 3600).items()
+                if k.startswith("req:")
+            ),
+            "requests_24h": sum(
+                int(round(v)) for k, v in _svc_sum(x for x in steps if x[0] >= now - 86400).items()
+                if k.startswith("req:")
+            ),
+            "documents": win["documents"],
+            "tokens": win["tokens"],
+            "latency": {"p50": win["p50"], "p95": win["p95"]},
+            "device_lost": win["device_lost"],
+            "last_request_ts": last_req,
+            "last_request_age_s": round(now - last_req, 1) if last_req is not None else None,
+            "events": [{"t": t, "kind": k} for t, k in evs],
+            "downs": sum(1 for _t, k in evs if k == "down"),
+        }
+        if series:
+            groups = {}
+            for ts, d in steps:
+                if ts >= cutoff:
+                    groups.setdefault(int(ts // width) * width, []).append((ts, d))
+            pts = []
+            for t in sorted(groups):
+                f = _svc_figures(_svc_sum(groups[t]))
+                if not f["count"]:
+                    continue  # buckets without requests are omitted, as in request_series
+                pts.append({"t": t, "n": f["count"], "errors": f["errors"], "p50": f["p50"],
+                            "p95": f["p95"], "documents": f["documents"]})
+            s["series"] = pts
+        out.append(s)
+    if con is not None:
+        con.close()
+    return out
+
+
 def backfill():
     """One-time: fold the whole metrics file into buckets, then set offset."""
     global _offset
@@ -2067,7 +2635,7 @@ def build_state():
         "stall_threshold_s": STALL_S,
     }
 
-    return {
+    st = {
         "now": now,
         "window_min": WINDOW_MIN,
         "poll_age": round(now - live["poll_ts"], 1) if live["poll_ts"] else None,
@@ -2144,6 +2712,9 @@ def build_state():
         "slots": slots,
         "recent": recent,
     }
+    if SERVICES:
+        st["services"] = service_live(now)  # live state only; window figures are in /api/history
+    return st
 
 
 # ---------------- history (selectable window) ----------------
@@ -2331,7 +2902,7 @@ def build_history(window_sec):
             )
         return pts
 
-    return {
+    out = {
         "now": now,
         "window_sec": window_sec,
         "config_id": read_config_id(),
@@ -2346,6 +2917,9 @@ def build_history(window_sec):
         "depth": depth_series(window_sec, now),
         "events": events,
     }
+    if SERVICES:
+        out["services"] = service_stats(window_sec, now, series=True)
+    return out
 
 
 # ---------------- Prometheus exposition (/metrics) ----------------
@@ -2413,6 +2987,13 @@ PROM_FAMILIES = (
         "Whole-box cumulative energy from the energy feed's counter (kWh).",
     ),
     ("slotpin_temperature_celsius", "gauge", "Sensor temperature, by sensor (cpu, gpu, nvme)."),
+    ("slotpin_service_up", "gauge", "1 when a side service (DASH_SERVICES) answers, by service."),
+    ("slotpin_service_requests_in_flight", "gauge", "A side service's requests in flight."),
+    (
+        "slotpin_service_last_request_age_seconds",
+        "gauge",
+        "Seconds since a side service's request counter last increased.",
+    ),
 )
 
 
@@ -2567,6 +3148,12 @@ def _prom_gauges(st):
     ]
     for s in ("cpu", "gpu", "nvme"):
         out.append(("slotpin_temperature_celsius", (("sensor", s),), tv.get(s + "_c")))
+    for sv in st.get("services") or []:
+        lab = (("service", sv["name"]),)
+        if sv.get("up") is not None:
+            out.append(("slotpin_service_up", lab, 1 if sv["up"] else 0))
+        out.append(("slotpin_service_requests_in_flight", lab, sv.get("in_flight")))
+        out.append(("slotpin_service_last_request_age_seconds", lab, sv.get("last_request_age_s")))
     return [(n, labels, v) for n, labels, v in out if isinstance(v, int | float) and v == v]
 
 
@@ -2700,6 +3287,19 @@ def _parse_boxes(spec):
 
 
 BOXES = _parse_boxes(DASH_BOXES)
+def _unique_services(pairs):
+    """Keep the first entry per name; later duplicates are ignored with a warning."""
+    out, seen = [], set()
+    for name, url in pairs:
+        if name in seen:
+            print(f"DASH_SERVICES: duplicate name {name!r} ignored ({url})")
+            continue
+        seen.add(name)
+        out.append((name, url))
+    return out
+
+
+SERVICES = _unique_services(_parse_boxes(DASH_SERVICES))
 
 
 def render_page():
@@ -3008,7 +3608,8 @@ function xticks(tmin,tmax){
     else{lab=d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});if(span>86400)lab=d.toLocaleDateString('en-GB',{weekday:'short'})+' '+lab;}
     return [t,lab];});
 }
-// o: {id,title,val,ymin,ymax,ymaxMin,yfmt,int,col,rows,lines,bars,stack,nofail}
+// o: {id,title,val,ymin,ymax,ymaxMin,yfmt,int,col,rows,lines,bars,stack,nofail,nohit}
+//  nohit: its markers do not filter the turn list (side-service charts)
 //  lines: [{col,w,pts:[{t,v,v2}],band,light}]; bars: {col,w,pts}; stack: {w,pts:[{t,a,b,c}],cols}
 //  rows (readout): [{lab,col,w,pts,fmt}] ; pts may carry x (already escaped html, e.g. miss reasons)
 function mkChart(o,ctx){
@@ -3105,7 +3706,7 @@ function mkChart(o,ctx){
         parts.push(`<span style="color:${r.col}">${esc(r.lab)} ${esc(r.fmt?r.fmt(p):f(p.v))}</span>`);
         if(p.x&&!extra)extra=` <span class="mono">· ${p.x}</span>`;});
       return `<b>${esc(fstamp(t))}</b> `+(parts.join(' · ')||'<span class="mono">no data</span>')+extra;},
-    hit(vx){let best=null,bd=tol;
+    hit(vx){if(o.nohit)return null;let best=null,bd=tol;
       mk.forEach(m=>{const d=Math.abs(m.x-vx);if(d<=bd){bd=d;best=m;}});
       if(!best)return null;
       const a=Math.floor(best.t/ctx.rw)*ctx.rw;return {from:a,to:a+ctx.rw};}};
@@ -3170,7 +3771,7 @@ function dhairs(on,i){
 const LEG=`<div class="leg"><span><i class="lm m-down"></i>down</span><span><i class="lm m-up"></i>up</span><span><i class="lm m-stall"></i>stall</span><span><i class="lm m-stall_cleared"></i>stall cleared</span><span><i class="lm m-fail"></i>failures</span><span class="mono">click a marker to filter the turn list</span></div>`;
 // v: window values from the cards, as display strings
 function chartBlocks(hi,v,st){
-  if(!hi)return {health:'',perf:'',cache:'',system:''};
+  if(!hi)return {health:'',perf:'',cache:'',services:'',system:''};
   // two columns above 900 px (matches the .chgrid media query), else one. Every chart gets the
   // same W = column width - 76 (40 px y-label gutter + 6 gap + 28 padding + 2 border), so
   // all plot areas are equally wide and start at the same offset inside their column.
@@ -3229,6 +3830,7 @@ function chartBlocks(hi,v,st){
       pctChart('draft','Draft accept %',v.draft,'draft_accept_pct',C.g)),
     cache:cg(pctChart('cachehit','Cache hit %',v.hit,'cache_hit_pct',C.c),
       pctChart('miss','Miss %',v.miss,'miss_pct',C.b,'miss_reasons'),bandLine('restore','Restore ms',v.restore,'restore_ms',0,'ms',C.w)),
+    services:svcCharts(hi,ctx,band,bandFmt,pts,C),
     system:cg(mkChart({id:'gtt',title:'GPU memory',val:v.gtt,yfmt:gbf,lines:[{lab:'GTT',col:C.a,w:sw,pts:pts(sm,p=>p.gtt_gb),fmt:p=>gbf(p.v)}]},ctx),
       mkChart({id:'power',title:'Power',val:v.power,yfmt:x=>fnum(x,0)+' W',lines:[{lab:'power',col:C.w,w:sw,pts:pts(sm,p=>p.power_w),fmt:p=>fnum(p.v,0)+' W'}]},ctx),
       tempChart('cputemp','CPU temp',v.cpu,'cpu_temp_c','cpu_temp_max_c'),tempChart('gputemp','GPU temp',v.gpu,'gpu_temp_c','gpu_temp_max_c'),
@@ -3236,6 +3838,65 @@ function chartBlocks(hi,v,st){
   };
   cs.html=html;cs.at=now;cs.win=curWin;cs.w=W;cs.force=false;
   return html;
+}
+// services: per service a latency chart (p50 line, p95 band) and requests per bucket; markers are
+// that service's own down / up events, not the upstream's
+const SLEG=`<div class="leg"><span><i class="lm m-down"></i>service down</span><span><i class="lm m-up"></i>service up</span></div>`;
+function svcCharts(hi,ctx,band,bandFmt,pts,C){
+  const sv=Array.isArray(hi.services)?hi.services:[], out=[];
+  sv.forEach((s,i)=>{
+    if(!s||!s.metrics)return;
+    const ser=Array.isArray(s.series)?s.series:[], rw=ctx.rw, L=s.latency||{}, R=s.requests||{};
+    const mk=(Array.isArray(s.events)?s.events:[]).filter(e=>(e.kind==='down'||e.kind==='up')&&finite(e.t)).slice(-MAXEV).map(e=>({kind:e.kind,t:e.t}));
+    const sc=Object.assign({},ctx,{mk});
+    out.push(mkChart({id:'svc'+i+'_lat',title:s.name+' latency',val:finite(L.p50)?fnum(L.p50,2)+' s':'—',nohit:true,
+      lines:[{lab:'p50',col:C.a,w:rw,pts:band(ser,'p50','p95'),band:true,fmt:bandFmt(2,'s')}]},sc));
+    out.push(mkChart({id:'svc'+i+'_req',title:s.name+' requests per bucket',val:fint(R.count),int:true,nofail:true,nohit:true,
+      bars:{w:rw,col:C.c,pts:pts(ser,p=>p.n).filter(p=>p.v>0)},
+      rows:[{lab:'requests',col:C.c,w:rw,pts:pts(ser,p=>p.n),fmt:p=>fnum(p.v,0)},
+            {lab:'errors',col:C.b,w:rw,pts:pts(ser,p=>p.errors).filter(p=>p.v>0),fmt:p=>fnum(p.v,0)}],yfmt:x=>fnum(x,0)},sc));
+  });
+  return out.length?SLEG+'<div class="chgrid">'+out.join('')+'</div>':'';
+}
+// card colour: red when down or the GPU device was lost in the window, amber on any non-ok request;
+// an idle service is not a warning
+// card colour: red when down or the GPU device was lost in the window (gufo_device_lost_total
+// grew, or a request ended with status device_lost), amber when a request ended with status
+// `error` or the live state is stale; cancelled / invalid are shown neutrally, idle is not a warning
+function svcLost(s){const by=(s.requests&&s.requests.by_status)||{};return (s.device_lost||0)+(by.device_lost||0);}
+function svcCls(s){return (s.up===false||svcLost(s)>0)?'crit':((s.stale||((s.requests&&s.requests.errors)||0)>0)?'warn':'');}
+function svcMark(cls,txt){return cls?`<span class="sum-${cls}">⚠ ${txt}</span>`:txt;}
+// coarse age for the one-line phone summary: 45s, 12m, 18h, 3d
+function fago(x){x=Math.max(0,Math.round(x));return x<60?x+'s':(x<3600?(x/60|0)+'m':(x<86400?(x/3600|0)+'h':(x/86400|0)+'d'));}
+function svcAgo(s){return s.last_request_age_s==null?'—':fdur(s.last_request_age_s)+' ago';}
+// one card per service: headline median latency, p95 beneath; a service that has never exposed
+// request counters (only /health) shows its up / down state as the headline. While down the
+// window figures stay on the card (red, ⚠ down)
+function svcCard(s){
+  const cls=svcCls(s), R=s.requests||{}, L=s.latency||{}, by=R.by_status||{};
+  const state=s.up===true?'up':(s.up===false?'down':(s.stale?'stale':'—'));
+  const l1=svcMark(s.up===false?'crit':(s.stale?'warn':''),esc(state))+(s.model?' · '+esc(s.model):'')+((s.in_flight||0)>0?' · '+esc(fint(s.in_flight))+' in flight':'');
+  if(!s.metrics)return card(esc(s.name),state,'',l1+'<br>no request metrics',s.up===false?'crit':(s.stale?'warn':''));
+  const l2='p95 '+esc(num(L.p95,2))+' s · req 1h '+esc(fint(s.requests_1h))+' · 24h '+esc(fint(s.requests_24h));
+  // documents and tokens in the window, then each non-ok status: error amber, device_lost red
+  const st=Object.keys(by).filter(k=>k!=='ok'&&by[k]>0).sort().map(k=>{const t=esc(k)+' '+esc(fint(by[k]));
+    return k==='error'?svcMark('warn',t):(k==='device_lost'?svcMark('crit',t):t);});
+  const l3=[esc(fint(s.documents))+' docs',esc(fint(s.tokens))+' tok'].concat(st).join(' · ');
+  const l4=((s.device_lost||0)>0?svcMark('crit','device lost ×'+esc(fint(s.device_lost)))+' · ':'')+'last request '+esc(svcAgo(s));
+  return card(esc(s.name),num(L.p50,2),' s',[l1,l2,l3,l4].join('<br>'),cls);
+}
+// phone summary: name (with ⚠ when the card is amber / red), requests in 24 h, p50, last request
+function svcSum(list){
+  const head=s=>{
+    if(s.up===false)return svcMark('crit',esc(s.name)+' down');
+    if(svcLost(s)>0)return svcMark('crit',esc(s.name)+' device lost');
+    if(s.stale)return svcMark('warn',esc(s.name)+' stale');
+    if(svcCls(s)==='warn')return svcMark('warn',esc(s.name)+' '+esc(fint(s.requests.errors))+' errors');
+    return esc(s.name);};
+  if(list.length===1){const s=list[0], p50=num((s.latency||{}).p50,1);
+    const ago=s.last_request_age_s==null?'—':fago(s.last_request_age_s)+' ago';
+    return [head(s)].concat(s.metrics?[esc(fint(s.requests_24h))+'/24h',esc(p50)+(p50==='—'?'':'s'),esc(ago)]:[]).join(' · ');}
+  return list.map(head).join(' · ')+' · '+esc(fint(list.reduce((a,s)=>a+(s.requests_24h||0),0)))+' req/24h';
 }
 // chart pointer handling: one crosshair across every chart, click a marker to filter the turn list
 function chartPos(e,svg){
@@ -3395,6 +4056,9 @@ function renderCards(c, st, hi){
     draft:wv(DR.pct,0,'%'),hit:wv(CH.pct,0,'%'),miss:wv(CS.miss_pct,0,'%'),restore:wv(RS.p50,0,' ms'),
     gtt:wv(gb(hs.max_gtt_used_mb),1,' GB'),power:wv(hs.avg_power_w,0,' W'),cpu:wv(hs.max_cpu_temp_c,1,'°C'),
     gpu:wv(hs.max_gpu_temp_c,1,'°C'),nvme:wv(hs.max_nvme_temp_c,1,'°C')},st);
+  // side services (DASH_SERVICES), from the history reply for the selected window (Live: 900 s);
+  // no group at all when none are configured
+  const svcSrc=hi&&hi.services, svc=Array.isArray(svcSrc)?svcSrc.filter(s=>s&&typeof s==='object'):[];
   $('cards').innerHTML=
     grp('perf','Performance',[decCard,preCard,ttCard,rqCard,drCard,ccCard].filter(Boolean),
         sum(esc(num(D.p50,1))+' t/s','TTFT '+esc(num(T.p50,1))+' s',esc(num(R.per_hour,1))+'/h'),ch.perf)+
@@ -3402,6 +4066,7 @@ function renderCards(c, st, hi){
         sum('hit '+esc(num(CH.pct,0))+'%',(CS.kind==='llamacpp'?'cold ':'miss ')+esc(num(CS.miss_pct,0))+'%',esc(num(RS.p50,0))+' ms'),ch.cache)+
     grp('health','Health',[upCard,lcCard,fCard,memCard],
         sum(mark(up!=='up'?'crit':lcCls,(up!=='up'||!lcCls)?esc(up):'stalled'),mark(fCls,(F.count==null?'—':String(F.count))+' failed'),mark(mCls,esc(num(gb(minFree),1))+' GB free')),ch.health)+
+    (svc.length?grp('services','Services',svc.map(svcCard),svcSum(svc),ch.services):'')+
     grp('system','System',[gttCard,powCard,whCard,cpuCard,gpuCard,nvmeCard].filter(Boolean),
         sum('GPU mem '+esc(num(gb(hs.max_gtt_used_mb),1))+' GB',esc(num(hs.avg_power_w,0))+' W','CPU '+esc(num(hs.max_cpu_temp_c,0))+'°C'),ch.system);
 }
@@ -3421,6 +4086,7 @@ def main():
     backfill_requests()
     _flush_requests()
     threading.Thread(target=collector, daemon=True).start()
+    start_service_collectors()
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     print(f"slotpin-dash on http://{LISTEN_HOST}:{LISTEN_PORT} (db={DB_PATH})")
     srv.serve_forever()

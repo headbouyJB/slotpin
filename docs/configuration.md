@@ -160,6 +160,7 @@ A label is cosmetic (the `workload` field in metrics) unless it carries a `tier`
 | `DASH_ENERGY` | *(unset)* | URL of the smart plug's Prometheus `/metrics` endpoint for the live power card. Unset means the energy feed is off. See `docs/energy.md`. |
 | `DASH_LABEL` | *(machine hostname)* | This box's name, shown in the header and matched against `DASH_BOXES` to highlight the active tab. |
 | `DASH_BOXES` | *(empty)* | Box switcher: `name=url,name=url,...` (for example `box-a=http://192.0.2.10:8091,box-b=http://192.0.2.11:8091`). Empty means no switcher. |
+| `DASH_SERVICES` | *(empty)* | Side services watched read-only in a Services group: `name=url,name=url,...` (for example `reranker=http://127.0.0.1:9000`). Empty means no Services group and no polling. See `docs/dashboard.md`. |
 | `DASH_WINDOW_MIN` | `15` | Length in minutes of the live window used for the live cards. |
 | `DASH_POLL_SEC` | `3` | Seconds between polls of the upstream, proxy and energy feed. |
 | `DASH_STALL_S` | `300` | Seconds a busy slot's token counters may stay unchanged, with no turn completing, before the dashboard marks the upstream stalled. |

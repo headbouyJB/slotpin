@@ -7,6 +7,9 @@ A development tool (not part of the installed package, stdlib only). It starts:
   prefill, two idle) and a ``/metrics`` page with the token counters the
   dashboard's restart detection reads;
 * a fake energy feed (an ESPHome-style Prometheus page) on the same fake server;
+* a fake side service, a reranker on its own port, with ``/health``,
+  ``/v1/models`` and Gufo-style ``/metrics`` request counters, shown in the
+  dashboard's Services group (``DASH_SERVICES``);
 * a synthetic ``metrics.jsonl`` covering the last N days (default 7) up to now,
   built from the schemas in ``docs/metrics.md``, deterministic for a given
   ``--seed``;
@@ -19,7 +22,8 @@ A development tool (not part of the installed package, stdlib only). It starts:
 
 Nothing is read from the machine it runs on and nothing leaves 127.0.0.1. Every
 value shown is invented: box label ``demo``, config id ``gufo-demo-4slot``,
-routes ``chat`` and ``background``, model ``demo-model``.
+routes ``chat`` and ``background``, model ``demo-model``, side service
+``reranker`` serving ``demo-reranker``.
 
     python tools/demo_dashboard.py                  # prints the URL, Ctrl-C to stop
     python tools/demo_dashboard.py --once-seconds 30
@@ -51,6 +55,9 @@ LABEL = "demo"
 CONFIG_ID = "gufo-demo-4slot"
 BUILD = "demo-build-1"
 MODEL = "demo-model"
+SERVICE = "reranker"
+SERVICE_MODEL = "demo-reranker"
+SERVICE_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30)
 SLOTS = 4
 N_CTX = 131072
 MEM_TOTAL_MB = 131072  # 128 GB
@@ -619,6 +626,143 @@ class FakeBox:
         )
 
 
+# --------------------------------------------------------------------------
+# Fake side service: a reranker called directly by a client (not via the proxy)
+# --------------------------------------------------------------------------
+class FakeReranker:
+    """Invented rerank requests over the whole demo period (and a day past it);
+    the counters it serves are the requests up to the current time since its
+    last restart, so the history and the live polls continue each other."""
+
+    def __init__(self, seed: int, t0: float, now: float):
+        rng = random.Random(f"reranker:{seed}")
+        self.restart = now - 30 * 3600.0  # down two minutes, counters start again from 0
+        self.down = (self.restart - 120.0, self.restart)
+        self.reqs: list[tuple[float, float, int, int, str]] = []  # (t, seconds, docs, tokens, status)
+        m = int(t0 // 60)
+        while m * 60.0 < now + DAY:
+            t = m * 60.0
+            # memory searches come in small bursts, mostly in the daytime
+            if rng.random() < (0.002 + 0.03 * _diurnal(t)):
+                for _ in range(rng.choice([1, 1, 2, 3])):
+                    tt = t + rng.uniform(0, 60)
+                    if self.down[0] <= tt < self.down[1]:
+                        continue
+                    docs = rng.randint(8, 24)
+                    sec = min(29.0, max(0.03, 0.012 * docs * math.exp(rng.gauss(0, 0.35))))
+                    self.reqs.append((tt, sec, docs, docs * rng.randint(700, 1000), "ok"))
+            m += 1
+        # one failed and one cancelled request, two and three days back
+        for back, status in ((50 * 3600.0, "error"), (74 * 3600.0, "cancelled")):
+            if now - back > t0:
+                self.reqs.append((now - back, 0.2, 12, 0, status))
+        self.reqs.sort()
+
+    def up(self, t: float) -> bool:
+        return not self.down[0] <= t < self.down[1]
+
+    def counters(self, t: float) -> dict:
+        start = self.restart if t >= self.restart else -math.inf
+        req = {s: 0 for s in ("ok", "error", "cancelled", "invalid", "device_lost")}
+        bk = [0] * len(SERVICE_BUCKETS)
+        docs = toks = n = 0
+        ssum = 0.0
+        for tt, sec, d, k, st in self.reqs:
+            if tt > t:
+                break
+            if tt < start:
+                continue
+            req[st] += 1
+            docs += d
+            toks += k
+            ssum += sec
+            n += 1
+            for i, le in enumerate(SERVICE_BUCKETS):
+                if sec <= le:
+                    bk[i] += 1
+        return {"requests": req, "buckets": bk, "documents": docs, "tokens": toks,
+                "seconds_sum": ssum, "count": n}
+
+    def metrics_text(self, now: float | None = None) -> str:
+        c = self.counters(time.time() if now is None else now)
+        lines = ["gufo_device_lost_total 0"]
+        lines += [f'gufo_rerank_requests_total{{status="{s}"}} {v}' for s, v in c["requests"].items()]
+        lines.append(f"gufo_rerank_documents_total {c['documents']}")
+        lines.append(f"gufo_rerank_input_tokens_total {c['tokens']}")
+        for le, v in zip(SERVICE_BUCKETS, c["buckets"], strict=True):
+            lines.append(f'gufo_rerank_request_seconds_bucket{{le="{le}"}} {v}')
+        lines.append(f'gufo_rerank_request_seconds_bucket{{le="+Inf"}} {c["count"]}')
+        lines.append(f"gufo_rerank_request_seconds_sum {c['seconds_sum']:.3f}")
+        lines.append(f"gufo_rerank_request_seconds_count {c['count']}")
+        lines.append("gufo_rerank_requests_in_flight 0")
+        return "\n".join(lines) + "\n"
+
+
+def _make_service_handler(svc: FakeReranker):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            path = self.path.split("?", 1)[0]
+            if path == "/health":
+                body, ctype = '{"status":"ok"}', "application/json"
+            elif path == "/v1/models":
+                body = json.dumps({"object": "list", "data": [{"id": SERVICE_MODEL, "object": "model"}]})
+                ctype = "application/json"
+            elif path == "/metrics":
+                body, ctype = svc.metrics_text(), "text/plain; version=0.0.4"
+            else:
+                self.send_error(404)
+                return
+            data = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    return H
+
+
+def seed_service(dash, svc: FakeReranker, t0: float, now: float) -> None:
+    """One service_samples row per minute (the poller's row shape) and the restart events."""
+    rows = []
+    last_total = None
+    last_req = None
+    m = int(t0 // 60)
+    while m * 60.0 + 30.0 <= now:
+        t = m * 60.0 + 30.0
+        if not svc.up(t):
+            rows.append((SERVICE, m * 60, t, 0, None, None, None, None, None, None, None, None,
+                         None, None, last_req, None))
+        else:
+            c = svc.counters(t)
+            total = sum(c["requests"].values())
+            if last_total is not None and (total > last_total or (total < last_total and total > 0)):
+                last_req = t
+            last_total = total
+            bk = {repr(float(le)): float(v) for le, v in zip(SERVICE_BUCKETS, c["buckets"], strict=True)}
+            bk["+Inf"] = float(c["count"])
+            rows.append((SERVICE, m * 60, t, 1, SERVICE_MODEL, "rerank",
+                         json.dumps({k: float(v) for k, v in c["requests"].items()}),
+                         float(c["documents"]), float(c["tokens"]), round(c["seconds_sum"], 3),
+                         float(c["count"]), json.dumps(bk), 0.0, 0.0, last_req, None))
+        m += 1
+    con = dash._db()
+    with con:
+        con.executemany(
+            "INSERT OR REPLACE INTO service_samples(name, minute, " + ", ".join(dash._SVC_COLS)
+            + ") VALUES(" + ", ".join("?" * (len(dash._SVC_COLS) + 2)) + ")",
+            rows,
+        )
+        con.executemany(
+            "INSERT INTO service_events(ts, name, kind) VALUES(?, ?, ?)",
+            [(svc.down[0], SERVICE, "down"), (svc.down[1], SERVICE, "up")],
+        )
+    con.close()
+
+
 def _make_handler(box: FakeBox):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -649,7 +793,8 @@ def _make_handler(box: FakeBox):
 # Seeding the dashboard's history through its own functions
 # --------------------------------------------------------------------------
 def reset_dash_state(dash) -> None:
-    for name in ("_buckets", "_samples", "_events", "_req_pending", "_kv_pending"):
+    for name in ("_buckets", "_samples", "_events", "_req_pending", "_kv_pending", "_svc_live",
+                 "_svc_track"):
         getattr(dash, name).clear()
     dash._sample_dirty.clear()
     dash._energy_hist.clear()
@@ -745,6 +890,10 @@ def start_demo(
     fake_port = fake.server_address[1]
     threading.Thread(target=fake.serve_forever, daemon=True).start()
     demo._servers.append(fake)
+    rer = FakeReranker(seed, scn.t0, scn.now)
+    rsrv = ThreadingHTTPServer(("127.0.0.1", 0), _make_service_handler(rer))
+    threading.Thread(target=rsrv.serve_forever, daemon=True).start()
+    demo._servers.append(rsrv)
 
     # Replace the dashboard's inputs at the module level, before any thread starts.
     dash.LISTEN_HOST = "127.0.0.1"
@@ -757,6 +906,7 @@ def start_demo(
     dash.DASH_LABEL = LABEL
     dash.DRAFTER = "MTP"
     dash.BOXES = []
+    dash.SERVICES = [(SERVICE, f"http://127.0.0.1:{rsrv.server_address[1]}")]
     dash.POLL_SEC = poll_sec
     dash.read_meminfo = lambda: scn.model.mem(time.time(), bump=0.0)
     dash.read_temps = lambda: scn.model.temps(time.time(), active=0.5)
@@ -772,8 +922,10 @@ def start_demo(
     dash.backfill_requests()
     dash._flush_requests()
     dash._flush_db()
+    seed_service(dash, rer, scn.t0, scn.now)
 
     threading.Thread(target=dash.collector, daemon=True).start()
+    dash.start_service_collectors()
     srv = ThreadingHTTPServer((dash.LISTEN_HOST, dash.LISTEN_PORT), dash.Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     demo._servers.append(srv)
