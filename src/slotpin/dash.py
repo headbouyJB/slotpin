@@ -1897,6 +1897,7 @@ _SVC_LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 _SVC_DEVICE_LOST = re.compile(r"^gufo_device_lost_total(?:\{[^}]*\})?\s+(\S+)")
 _SVC_START = re.compile(r"^process_start_time_seconds(?:\{[^}]*\})?\s+(\S+)")
 SERVICE_MODELS_MAX = 64 << 10  # bytes read from /v1/models
+SERVICE_DETAIL_MAX = 60  # characters kept of /health's `detail`
 SERVICE_METRICS_MAX = 1 << 20  # bytes read from /metrics; a longer page is ignored, not truncated
 _svc_live = {}  # name -> {"up", "model", "kind", "in_flight", "has_metrics", "poll_ts"}
 _svc_track = {}  # name -> {"prev": last metrics seen, "up": last state, "last_req": epoch}
@@ -2002,8 +2003,27 @@ def _svc_get(url, limit, timeout):
     return None if len(body) > limit else body
 
 
+def _svc_detail(url, timeout):
+    """The optional short `detail` text of a JSON /health answer, else None.
+
+    Reads what has arrived piece by piece and gives up past `timeout` or
+    SERVICE_MODELS_MAX, so a body that trickles or never ends can't hold the poller."""
+    try:
+        deadline = time.monotonic() + timeout
+        body = b""
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            while chunk := r.read1(8192):
+                body += chunk
+                if len(body) > SERVICE_MODELS_MAX or time.monotonic() > deadline:
+                    return None
+        d = json.loads(body).get("detail")
+    except Exception:
+        return None
+    return d.strip()[:SERVICE_DETAIL_MAX] or None if isinstance(d, str) else None
+
+
 def _svc_poll(url, timeout=SERVICE_TIMEOUT_S):
-    """One read-only poll of a side service -> {"up", "model", "m"}.
+    """One read-only poll of a side service -> {"up", "model", "m"[, "detail"]}.
 
     up: /health decides (2xx = up, any other answer or no answer = down); only
     when the service has no /health route (404, 405, 501) does an answer from
@@ -2046,7 +2066,13 @@ def _svc_poll(url, timeout=SERVICE_TIMEOUT_S):
                 m = _parse_service_metrics(body.decode("utf-8", "replace"))
         except Exception:
             m = {}
-    return {"up": up, "model": model, "m": m}
+    out = {"up": up, "model": model, "m": m}
+    # asked for again, last and on its own, so a slow body can't cost the reads above
+    if up and not no_health and left() > 0:
+        detail = _svc_detail(base + "/health", min(1, left()))
+        if detail:
+            out["detail"] = detail
+    return out
 
 
 def _svc_total(m):
@@ -2115,6 +2141,7 @@ def _svc_record(name, res, now):
             "model": res.get("model"),
             "kind": m.get("kind"),
             "in_flight": m.get("in_flight"),
+            "detail": res.get("detail"),
             "has_metrics": bool(m),
             "poll_ts": now,
         }
@@ -2299,6 +2326,7 @@ def _svc_live_view(name, now):
         "model": live.get("model"),
         "kind": live.get("kind"),
         "in_flight": None if stale else live.get("in_flight"),
+        "detail": None if stale else live.get("detail"),
         "poll_age_s": age,
         "last_request_ts": last_req,
         "last_request_age_s": round(now - last_req, 1) if last_req is not None else None,
@@ -2374,6 +2402,7 @@ def service_stats(window_sec, now=None, series=False):
             "kind": lv["kind"] or known.get("kind"),
             "metrics": has_m,
             "in_flight": lv["in_flight"],
+            "detail": lv["detail"],
             "poll_age_s": lv["poll_age_s"],
             "requests": {k: win[k] for k in ("count", "by_status", "errors", "not_ok")},
             "requests_1h": sum(
@@ -2384,8 +2413,9 @@ def service_stats(window_sec, now=None, series=False):
                 int(round(v)) for k, v in _svc_sum(x for x in steps if x[0] >= now - 86400).items()
                 if k.startswith("req:")
             ),
-            "documents": win["documents"],
-            "tokens": win["tokens"],
+            # null for a service that never counted them (an image server, say)
+            "documents": win["documents"] if any(r.get("documents") is not None for r in rows) else None,
+            "tokens": win["tokens"] if any(r.get("tokens") is not None for r in rows) else None,
             "latency": {"p50": win["p50"], "p95": win["p95"]},
             "device_lost": win["device_lost"],
             "last_request_ts": last_req,
@@ -3324,7 +3354,7 @@ header .cfg{color:var(--dim);font-size:12px}
 .boxtab:hover{color:var(--fg);border-color:var(--accent)}
 .boxtab.on{background:var(--accent);color:#04121a;border-color:var(--accent);font-weight:600;pointer-events:none}
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:5px;vertical-align:middle}
-.dot.g{background:var(--good);box-shadow:0 0 8px var(--good)}.dot.b{background:var(--bad);box-shadow:0 0 8px var(--bad)}
+.dot.g{background:var(--good);box-shadow:0 0 8px var(--good)}.dot.b{background:var(--bad);box-shadow:0 0 8px var(--bad)}.dot.u{background:var(--dim)}
 .spacer{flex:1}.clock{color:var(--dim);font-size:12px}
 main{padding:18px 20px;max-width:1200px;margin:0 auto}
 .wsel{display:flex;gap:6px;margin:2px 0 16px}
@@ -3875,15 +3905,15 @@ function svcAgo(s){return s.last_request_age_s==null?'—':fdur(s.last_request_a
 function svcCard(s){
   const cls=svcCls(s), R=s.requests||{}, L=s.latency||{}, by=R.by_status||{};
   const state=s.up===true?'up':(s.up===false?'down':(s.stale?'stale':'—'));
-  const l1=svcMark(s.up===false?'crit':(s.stale?'warn':''),esc(state))+(s.model?' · '+esc(s.model):'')+((s.in_flight||0)>0?' · '+esc(fint(s.in_flight))+' in flight':'');
+  const l1=svcMark(s.up===false?'crit':(s.stale?'warn':''),esc(state))+(s.model?' · '+esc(s.model):'')+(s.detail?' · '+esc(s.detail):'')+((s.in_flight||0)>0?' · '+esc(fint(s.in_flight))+' in flight':'');
   if(!s.metrics)return card(esc(s.name),state,'',l1+'<br>no request metrics',s.up===false?'crit':(s.stale?'warn':''));
   const l2='p95 '+esc(num(L.p95,2))+' s · req 1h '+esc(fint(s.requests_1h))+' · 24h '+esc(fint(s.requests_24h));
   // documents and tokens in the window, then each non-ok status: error amber, device_lost red
   const st=Object.keys(by).filter(k=>k!=='ok'&&by[k]>0).sort().map(k=>{const t=esc(k)+' '+esc(fint(by[k]));
     return k==='error'?svcMark('warn',t):(k==='device_lost'?svcMark('crit',t):t);});
-  const l3=[esc(fint(s.documents))+' docs',esc(fint(s.tokens))+' tok'].concat(st).join(' · ');
+  const l3=(s.documents==null?[]:[esc(fint(s.documents))+' docs']).concat(s.tokens==null?[]:[esc(fint(s.tokens))+' tok']).concat(st).join(' · ');
   const l4=((s.device_lost||0)>0?svcMark('crit','device lost ×'+esc(fint(s.device_lost)))+' · ':'')+'last request '+esc(svcAgo(s));
-  return card(esc(s.name),num(L.p50,2),' s',[l1,l2,l3,l4].join('<br>'),cls);
+  return card(esc(s.name),num(L.p50,2),' s',[l1,l2,l3,l4].filter(Boolean).join('<br>'),cls);
 }
 // phone summary: name (with ⚠ when the card is amber / red), requests in 24 h, p50, last request
 function svcSum(list){
@@ -3932,8 +3962,11 @@ async function refresh(){
   const h=st.health,e=st.energy,sy=st.system;
   $('cfg').textContent=h.model_up?((h.config_id||'unknown')+(h.upstream_build?('  ·  '+h.upstream_build):'')):'no model loaded';
   $('clock').textContent=hhmmss(st.now)+(st.poll_age!=null?('  · poll '+st.poll_age+'s ago'):'');
+  // one light per side service: green up, red down, grey not polled yet or stale
+  const svl=(Array.isArray(st.services)?st.services:[]).map(s=>
+     `<span class="nw"><span class="dot ${s.up===true?'g':(s.up===false?'b':'u')}" style="margin-left:12px"></span>${esc(s.name)}</span> `).join('');
   $('health').innerHTML=`<span class="dot ${h.proxy_up?'g':'b'}"></span>proxy `+
-     `<span class="dot ${h.model_up?'g':'b'}" style="margin-left:12px"></span>model `+
+     `<span class="dot ${h.model_up?'g':'b'}" style="margin-left:12px"></span>model `+svl+
      `<span style="margin-left:12px" class="mono">${h.slots_ok?(h.slots_busy+'/'+h.slots_total+' busy'):'slots n/a'}</span>`;
 
   // live slots + recent stream (always live)

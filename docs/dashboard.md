@@ -406,6 +406,11 @@ timeouts, and stops trying further endpoints once the poll has taken 6 s:
 - `GET /health` decides up / down: 2xx is up, any other status (a `503` while
   loading, say) or no answer is down. Only when the service has no `/health`
   route (`404`, `405` or `501`) does an answer from `GET /v1/models` count as up;
+- a JSON `/health` body may carry a short `detail` string, shown on the card
+  after the model, for example `{"status": "ok", "detail": "model loaded"}`. At
+  most 60 characters are kept. It comes from a second `GET /health` at the end of
+  the poll, ignored when longer than 64 KiB or slower than about 1 s; it never
+  affects up / down;
 - `GET /v1/models` for the model id (the first entry of `data`; at most 64 KiB is read);
 - `GET /metrics` (Prometheus text, at most 1 MiB; a longer page is ignored for
   that poll rather than parsed truncated). Recognised families, for any task name
@@ -450,35 +455,40 @@ kept in the rows, so it survives a dashboard restart.
 
 **API.** `/api/state` carries `services` as a cheap live view only (memory, no
 database read): per service `name`, `up` (`null` until the first poll or when
-stale), `stale`, `model`, `kind`, `in_flight`, `poll_age_s`, `last_request_ts`,
-`last_request_age_s`. `/api/history` carries the full view for the selected
-window (the page reads this one, Live 15m included): the live fields plus
-`metrics` (request counters seen in any stored row of the last 24 h or the
-window, or the live poll), `requests` (`count`, `by_status`, `errors` = status
-`error`, `not_ok` = every status other than `ok`), `requests_1h`,
-`requests_24h`, `documents`, `tokens`, `latency` (`p50`, `p95`, seconds),
-`device_lost` (increase of `gufo_device_lost_total` in the window),
-`events` (`t`, `kind` `down`/`up`), `downs` and `series` per request bucket
-(`t`, `n`, `errors`, `p50`, `p95`, `documents`; buckets without requests
-omitted).
+stale), `stale`, `model`, `kind`, `in_flight`, `detail` (`null` when there is
+none), `poll_age_s`, `last_request_ts`, `last_request_age_s`. `/api/history`
+carries the full view for the selected window (the page reads this one, Live 15m
+included): the live fields plus `metrics` (request counters seen in any stored
+row of the last 24 h or the window, or the live poll), `requests` (`count`,
+`by_status`, `errors` = status `error`, `not_ok` = every status other than
+`ok`), `requests_1h`, `requests_24h`, `documents`, `tokens` (`null` for a
+service without those counters), `latency` (`p50`, `p95`, seconds),
+`device_lost` (increase of `gufo_device_lost_total` in the window), `events`
+(`t`, `kind` `down`/`up`), `downs` and `series` per request bucket (`t`, `n`,
+`errors`, `p50`, `p95`, `documents`; buckets without requests omitted).
+
+**Lights.** The page header shows one light per service after `proxy` and
+`model`: green up, red down, grey while the state is unknown (not polled yet, or
+stale). They follow the live state in every window.
 
 **Card.** Label = the service name; headline = median latency in the window
 (seconds), or `up` / `down` for a service that has never exposed request
-counters. Sub-lines: state · model (· in flight); `p95 · req 1h N · 24h N`;
-documents · tokens in the window, then each non-`ok` status with its count;
+counters. Sub-lines: state · model (· `detail`) (· in flight); `p95 · req 1h N ·
+24h N`; documents · tokens in the window (left out when no stored row of the
+last 24 h or the window has them), then each non-`ok` status with its count;
 `last request 18h 3m ago`. Red when down, or the device was lost in the window
 (`gufo_device_lost_total` grew, or a request ended with status `device_lost`);
 amber when a request ended with status `error`, or the live state is stale;
-`cancelled` and `invalid` are listed without colour. The ⚠ sits on the item
-that is amber or red. While the service is down the card keeps its window
-figures (red, `⚠ down`). An idle service is not a warning: the last-request age
-is shown neutrally. On a phone the group collapses to `reranker · 36/24h · 0.2s
-· 1h ago` (`⚠ reranker down` / `stale` / `N errors` when coloured; `—` without
-a unit when there is no latency). Charts (behind "show charts"): latency per
-bucket (p50 line, p50-p95 band) and requests per bucket (bars, `error` requests
-in the readout) for each service with metrics, with that service's own down /
-up events as markers. Unlike the other charts, clicking a service chart does not
-filter the turn list (those are the proxy's turns).
+`cancelled` and `invalid` are listed without colour. The ⚠ sits on the item that
+is amber or red. While the service is down the card keeps its window figures
+(red, `⚠ down`). An idle service is not a warning: the last-request age is shown
+neutrally. On a phone the group collapses to `reranker · 36/24h · 0.2s · 1h ago`
+(`⚠ reranker down` / `stale` / `N errors` when coloured; `—` without a unit when
+there is no latency). Charts (behind "show charts"): latency per bucket (p50
+line, p50-p95 band) and requests per bucket (bars, `error` requests in the
+readout) for each service with metrics, with that service's own down / up events
+as markers. Unlike the other charts, clicking a service chart does not filter
+the turn list (those are the proxy's turns).
 
 **Prometheus.** `/metrics` adds gauges `slotpin_service_up`,
 `slotpin_service_requests_in_flight` and
