@@ -8,7 +8,7 @@ import json
 import re
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import pytest
 from test_dash_review import _card, _hist, _run, _state, needs_node
@@ -647,3 +647,134 @@ def test_service_charts_render_while_down(tmp_path):
     html = res["w900"]  # chart markup is in the group even while collapsed
     assert 'data-id="svc0_lat"' in html and 'data-id="svc0_req"' in html
     assert "mk-down" in html and "service down" in html
+
+
+# ---------------- header lights, detail, services without documents ----------------
+def test_health_detail_is_kept_short_and_optional(env):
+    cases = [
+        (json.dumps({"status": "ok", "detail": " image model loaded "}), "image model loaded"),
+        (json.dumps({"detail": "x" * 500}), "x" * dash.SERVICE_DETAIL_MAX),
+        (json.dumps({"detail": 5}), None),
+        (json.dumps({"detail": "  "}), None),
+        (json.dumps(["detail"]), None),
+        ("ok", None),
+    ]
+    for body, want in cases:
+        srv, url = _serve_codes({"/health": (200, body)})
+        try:
+            r = dash._svc_poll(url, timeout=2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert r["up"] is True and r.get("detail") == want
+    dash._svc_record("reranker", {"up": True, "model": "m", "m": {}, "detail": "swapping"}, NOW)
+    assert dash._svc_live_view("reranker", NOW + 1)["detail"] == "swapping"
+    assert dash._svc_live_view("reranker", NOW + 600)["detail"] is None  # stale
+
+
+def test_service_without_documents_reports_null(env):
+    m = dash._parse_service_metrics('gufo_image_requests_total{status="ok"} 2\n')
+    dash._svc_record("reranker", {"up": True, "model": "m", "m": m}, NOW - 60)
+    s = dash.service_stats(900, now=NOW)[0]
+    assert s["metrics"] is True and s["documents"] is None and s["tokens"] is None
+
+
+@needs_node
+def test_header_lights_follow_the_live_state(tmp_path):
+    svs = [_svc(name="a"), _svc(name="b", up=False), _svc(name="c", up=None, stale=True), _svc(name="<i>")]
+    h = _run(tmp_path, 900, state=_state(services=svs))["health"]
+    dots = re.findall(r'class="dot (\w)"[^>]*></span>([^<\s]+)', h)
+    assert dots == [("g", "proxy"), ("g", "model"), ("g", "a"), ("b", "b"), ("u", "c"), ("g", "&lt;i&gt;")]
+    assert "<i>" not in h
+    h = _run(tmp_path, 900, state=_state())["health"]
+    assert h.count('class="dot') == 2  # none configured: proxy and model only
+
+
+@needs_node
+def test_card_shows_detail_and_omits_absent_documents(tmp_path):
+    s = _svc(name="images", detail="worker <loaded>", documents=None, tokens=None)
+    hi = _hist()
+    hi["services"] = [s]
+    sub = _card(_run(tmp_path, 900, state=_state(services=[s]), history=hi, wins=(900,))["w900"], "images")["sub"]
+    assert "demo-reranker · worker &lt;loaded&gt;" in sub
+    assert "docs" not in sub and "tok" not in sub and "<br><br>" not in sub
+
+
+@pytest.mark.parametrize("how", ["trickle", "stall", "truncated", "oversize"])
+def test_bad_health_body_never_affects_up_or_the_other_reads(how):
+    stop = threading.Event()
+    models = json.dumps({"data": [{"id": "demo-reranker"}]}).encode()
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = {"/v1/models": models, "/metrics": GUFO_TEXT.encode()}.get(self.path)
+            self.send_response(200)
+            if body is not None:
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if how == "truncated":
+                self.send_header("Content-Length", "500")
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"detail": "x"' if how != "oversize" else b" " * (2 << 16))
+                if how == "oversize":
+                    self.wfile.write(b'{"detail": "x"}')
+                while how in ("trickle", "stall") and not stop.wait(0.1):
+                    if how == "trickle":
+                        self.wfile.write(b" ")
+            except OSError:
+                pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        t0 = time.monotonic()
+        r = dash._svc_poll(f"http://127.0.0.1:{srv.server_address[1]}", timeout=1)
+        took = time.monotonic() - t0
+    finally:
+        stop.set()
+        srv.shutdown()
+        srv.server_close()
+    assert r["up"] is True and r["model"] == "demo-reranker" and r["m"]["requests"]["ok"] == 3
+    assert "detail" not in r and took < 5
+
+
+@pytest.mark.parametrize("size", [0, 4 << 20])
+def test_one_connection_at_a_time_server_keeps_model_and_metrics(size):
+    models = json.dumps({"data": [{"id": "demo-reranker"}]}).encode()
+    health = json.dumps({"detail": "model loaded"}).encode() + b" " * size
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = {"/v1/models": models, "/metrics": GUFO_TEXT.encode()}.get(self.path, health)
+            self.close_connection = False  # keep-alive whatever the client asked for
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                self.close_connection = True
+
+    class Quiet(HTTPServer):
+        def handle_error(self, *a):
+            pass
+
+    srv = Quiet(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        r = dash._svc_poll(f"http://127.0.0.1:{srv.server_address[1]}", timeout=1)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert r["up"] is True and r["model"] == "demo-reranker" and r["m"]["requests"]["ok"] == 3
+    assert r.get("detail") == (None if size else "model loaded")

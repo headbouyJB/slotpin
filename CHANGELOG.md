@@ -9,6 +9,15 @@ stability guarantee yet).
 
 ## [Unreleased]
 
+### Added -- dashboard: header lights for side services
+
+- With `DASH_SERVICES` set, the header shows one light per service next to
+  `proxy` and `model`: green up, red down, grey unknown or stale.
+- A service whose JSON `/health` answer has a short `detail` string shows it on
+  its card; `services[]` in the API gains `detail`.
+- The card leaves out documents / tokens for a service that never counted them
+  (top-level `documents` / `tokens` are `null` in `/api/history` instead of 0).
+
 ### Added -- dashboard: decode and prefill speed against context depth
 
 - Two charts in the Performance group, under the Decode and Prefill time
